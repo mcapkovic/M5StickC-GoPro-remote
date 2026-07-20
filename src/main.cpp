@@ -6,7 +6,7 @@
 #include <BLERemoteCharacteristic.h>
 #include <BLESecurity.h>
 
-static constexpr const char* FW_VERSION = "1.0.1";
+static constexpr const char* FW_VERSION = "1.1.1";
 
 // Open GoPro BLE UUIDs
 static BLEUUID GOPRO_SERVICE((uint16_t)0xFEA6);
@@ -48,16 +48,17 @@ volatile bool statusChanged = false;
 volatile bool connectionLost = false;
 bool connectingInProgress = false;
 bool statusRegistered = false;
-bool notificationsReady = false;
+volatile bool notificationsReady = false;
+volatile bool notificationsStarting = false;
+volatile bool syncPending = false;
 
 enum InfoPage : uint8_t { PAGE_MAIN, PAGE_CAMERA, PAGE_BATTERIES, PAGE_CONNECTION, PAGE_COUNT };
 InfoPage currentPage = PAGE_MAIN;
 
 String cameraName = "GoPro";
-String currentTitle;
-String currentDetail;
+char currentTitle[32] = "";
+char currentDetail[64] = "";
 uint32_t lastStatusQuery = 0;
-uint32_t lastKeepAlive = 0;
 uint32_t lastPowerUpdate = 0;
 uint32_t lastScreenRefresh = 0;
 int m5Battery = -1;
@@ -84,7 +85,8 @@ void renderScreen() {
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.setTextSize(1);
   M5.Display.setTextDatum(top_left);
-  String shortName = cameraName.length() > 10 ? cameraName.substring(0, 10) : cameraName;
+  char shortName[11];
+  snprintf(shortName, sizeof(shortName), "%.10s", cameraName.c_str());
   M5.Display.drawString(shortName, 2, 3);
 
   char power[20];
@@ -99,7 +101,7 @@ void renderScreen() {
   M5.Display.setTextDatum(middle_center);
   M5.Display.setTextSize(2);
   M5.Display.drawString(currentTitle, M5.Display.width()/2, M5.Display.height()/2 - 5);
-  if (currentDetail.length()) {
+  if (currentDetail[0]) {
     M5.Display.setTextSize(1);
     M5.Display.drawString(currentDetail, M5.Display.width()/2, M5.Display.height() - 12);
   }
@@ -107,8 +109,8 @@ void renderScreen() {
 }
 
 void drawScreen(const char* title, const char* detail = nullptr) {
-  currentTitle = title;
-  currentDetail = detail ? detail : "";
+  snprintf(currentTitle, sizeof(currentTitle), "%s", title ? title : "");
+  snprintf(currentDetail, sizeof(currentDetail), "%s", detail ? detail : "");
   renderScreen();
 }
 
@@ -263,6 +265,8 @@ class ClientCallbacks : public BLEClientCallbacks {
     queryRsp = nullptr;
     statusRegistered = false;
     notificationsReady = false;
+    notificationsStarting = false;
+    syncPending = false;
     if (!connectingInProgress) connectionLost = true;
   }
 };
@@ -384,11 +388,13 @@ class AdvertisedCallbacks : public BLEAdvertisedDeviceCallbacks {
   }
 };
 
+AdvertisedCallbacks advertisedCallbacks;
+
 bool scanForCamera(uint32_t seconds = 8) {
   if (foundCamera) { delete foundCamera; foundCamera = nullptr; }
   drawScreen("SEARCHING...");
   BLEScan* scan = BLEDevice::getScan();
-  scan->setAdvertisedDeviceCallbacks(new AdvertisedCallbacks(), true);
+  scan->setAdvertisedDeviceCallbacks(&advertisedCallbacks, true);
   scan->setActiveScan(true);
   scan->setInterval(100);
   scan->setWindow(80);
@@ -451,27 +457,53 @@ bool connectCamera() {
   return true;
 }
 
-bool setupNotifications(const char* detail = "subscribing to updates") {
-  if (notificationsReady) return true;
-  if (!connected || !commandRsp || !queryRsp) return false;
+void notificationSetupTask(void* clientArg) {
+  BLEClient* setupClient = static_cast<BLEClient*>(clientArg);
+  BLERemoteCharacteristic* localCommandRsp = commandRsp;
+  BLERemoteCharacteristic* localQueryRsp = queryRsp;
 
-  drawScreen("GETTING READY", detail);
-  if (commandRsp->canNotify()) commandRsp->registerForNotify(commandNotify);
-  if (queryRsp->canNotify()) queryRsp->registerForNotify(queryNotify);
-  notificationsReady = true;
-  return connected;
+  if (localCommandRsp && localCommandRsp->canNotify()) {
+    localCommandRsp->registerForNotify(commandNotify);
+  }
+  if (localQueryRsp && localQueryRsp->canNotify()) {
+    localQueryRsp->registerForNotify(queryNotify);
+  }
+
+  bool stillCurrent = connected && client == setupClient && setupClient->isConnected();
+  notificationsReady = stillCurrent;
+  notificationsStarting = false;
+  if (stillCurrent) syncPending = true;
+  vTaskDelete(nullptr);
 }
 
-void syncCameraStatus() {
-  if (!connected || !queryReq) return;
+bool startNotificationSetup(const char* detail = "subscribing to updates") {
+  if (notificationsReady || notificationsStarting) return true;
+  if (!connected || !client || !commandRsp || !queryRsp) return false;
+
+  drawScreen("GETTING READY", detail);
+  notificationsStarting = true;
+  BaseType_t created = xTaskCreatePinnedToCore(
+      notificationSetupTask, "gopro_notify", 4096, client, 1, nullptr, 1);
+  if (created != pdPASS) {
+    notificationsStarting = false;
+    drawScreen("SYNC FAILED", "could not start task");
+    return false;
+  }
+  return true;
+}
+
+void syncCameraStatus(bool includeSettings = false) {
+  if (!connected || !queryReq || !notificationsReady) return;
   if (!statusRegistered) {
     queryReq->writeValue(REGISTER_STATUS, sizeof(REGISTER_STATUS), true);
     statusRegistered = true;
     delay(100);
   }
   queryReq->writeValue(QUERY_STATUS, sizeof(QUERY_STATUS), true);
-  delay(50);
-  queryReq->writeValue(QUERY_VIDEO_SETTINGS, sizeof(QUERY_VIDEO_SETTINGS), true);
+  if (includeSettings) {
+    delay(50);
+    queryReq->writeValue(QUERY_VIDEO_SETTINGS, sizeof(QUERY_VIDEO_SETTINGS), true);
+  }
 }
 
 bool sendShutter(bool on) {
@@ -500,21 +532,36 @@ bool sendShutter(bool on) {
     // The first shutter write has already been sent. Slow notification setup
     // happens afterward so it cannot delay the actual start of recording.
     drawScreen(on ? "RECORDING" : "STOP SENT", "syncing display");
-    if (!setupNotifications("recording already sent")) {
+    if (!startNotificationSetup("recording already sent")) {
       drawScreen("SYNC FAILED", "record command was sent");
       return false;
     }
+    return true;
   }
 
   delay(100);
   if (!connected || !queryReq) {
-    drawScreen("CONNECTION LOST", "press A to reconnect");
+    drawScreen("LINK LOST", "press A to reconnect");
     return false;
   }
-  syncCameraStatus();
+  syncCameraStatus(false);
   delay(500);
   drawCurrentState();
   return true;
+}
+
+bool disconnectCameraAndWait() {
+  if (!client || !client->isConnected()) return true;
+
+  connectingInProgress = true;
+  client->disconnect();
+  uint32_t deadline = millis() + 2000;
+  while (client->isConnected() && (int32_t)(deadline - millis()) > 0) {
+    M5.update();
+    delay(10);
+  }
+  connectingInProgress = false;
+  return !client->isConnected();
 }
 
 void setup() {
@@ -542,7 +589,7 @@ void loop() {
 
   if (connectionLost) {
     connectionLost = false;
-    drawScreen("CONNECTION LOST", "press A to reconnect");
+    drawScreen("LINK LOST", "press A to reconnect");
   } else if (statusChanged) {
     statusChanged = false;
     drawCurrentState();
@@ -556,14 +603,12 @@ void loop() {
         // shutter command before nonessential status and settings queries.
         sendShutter(true);
       } else if (!recordingKnown && queryReq) {
-        syncCameraStatus();
-        uint32_t deadline = millis() + 1200;
-        while (!recordingKnown && (int32_t)(deadline - millis()) > 0) {
-          M5.update();
-          delay(10);
+        if (!notificationsReady) {
+          startNotificationSetup("wait for camera status");
+        } else {
+          syncCameraStatus(false);
+          drawScreen("SYNCING", "press A again shortly");
         }
-        if (recordingKnown) sendShutter(!recording);
-        else drawScreen("STATE UNKNOWN", "wait, then press A");
       } else {
         sendShutter(!recording);
       }
@@ -572,31 +617,40 @@ void loop() {
 
   // Side button long press: force a full disconnect, rescan, and reconnect.
   if (M5.BtnB.wasHold()) {
-    connectingInProgress = true;
-    if (client && client->isConnected()) client->disconnect();
-    connected = false;
-    recordingKnown = false;
-    currentPage = PAGE_MAIN;
-    bool found = scanForCamera();
-    connectingInProgress = false;
-    if (found && connectCamera()) {
-      if (setupNotifications()) {
-        drawScreen("SYNCING", "reading camera status");
-        syncCameraStatus();
-        delay(500);
-        drawCurrentState();
+    if (notificationsStarting) {
+      drawScreen("PLEASE WAIT", "sync still in progress");
+    } else if (!disconnectCameraAndWait()) {
+      drawScreen("DISCONNECT FAIL", "hold B to retry");
+    } else {
+      recordingKnown = false;
+      currentPage = PAGE_MAIN;
+      bool found = scanForCamera();
+      if (!found) {
+        drawScreen("NO GOPRO", "enable GoPro pairing");
+      } else if (!connectCamera()) {
+        drawScreen("CONNECT FAIL", "press A to retry");
+      } else {
+        startNotificationSetup();
       }
     }
-    else drawScreen("NO GOPRO", "enable GoPro pairing");
   } else if (M5.BtnB.wasClicked()) {
     // Side button short press: cycle through the information pages.
     currentPage = static_cast<InfoPage>((currentPage + 1) % PAGE_COUNT);
     drawCurrentState();
+    if (currentPage == PAGE_CAMERA && notificationsReady) {
+      syncCameraStatus(true);
+    }
   }
 
-  if (connected && millis() - lastStatusQuery > 5000) {
+  if (notificationsReady && syncPending) {
+    syncPending = false;
+    drawScreen("SYNCING", "reading camera status");
+    syncCameraStatus(true);
+  }
+
+  if (connected && notificationsReady && millis() - lastStatusQuery > 5000) {
     lastStatusQuery = millis();
-    syncCameraStatus();
+    syncCameraStatus(false);
   }
 
   // Update the M5 battery/USB indicator without replacing the current message.
