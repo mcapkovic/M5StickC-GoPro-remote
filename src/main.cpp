@@ -6,6 +6,8 @@
 #include <BLERemoteCharacteristic.h>
 #include <BLESecurity.h>
 
+static constexpr const char* FW_VERSION = "1.0.0";
+
 // Open GoPro BLE UUIDs
 static BLEUUID GOPRO_SERVICE((uint16_t)0xFEA6);
 static BLEUUID COMMAND_REQ("b5f90072-aa8d-11e3-9046-0002a5d5c51b");
@@ -17,9 +19,11 @@ static BLEUUID QUERY_RSP("b5f90077-aa8d-11e3-9046-0002a5d5c51b");
 static uint8_t SHUTTER_ON[]  = {0x03, 0x01, 0x01, 0x01};
 static uint8_t SHUTTER_OFF[] = {0x03, 0x01, 0x01, 0x00};
 
-// Query status 10 (encoding), 13 (recording duration), and 70 (battery percentage).
-static uint8_t QUERY_STATUS[]    = {0x04, 0x13, 0x0A, 0x0D, 0x46};
-static uint8_t REGISTER_STATUS[] = {0x04, 0x53, 0x0A, 0x0D, 0x46};
+// Query encoding, duration, battery, and active preset group (camera mode).
+static uint8_t QUERY_STATUS[]    = {0x05, 0x13, 0x0A, 0x0D, 0x46, 0x60};
+static uint8_t REGISTER_STATUS[] = {0x05, 0x53, 0x0A, 0x0D, 0x46, 0x60};
+// Query setting 2 (resolution), 3 (FPS), and 108 (video aspect ratio).
+static uint8_t QUERY_VIDEO_SETTINGS[] = {0x04, 0x12, 0x02, 0x03, 0x6C};
 
 BLEClient* client = nullptr;
 BLERemoteCharacteristic* commandReq = nullptr;
@@ -32,11 +36,19 @@ volatile bool recording = false;
 volatile uint32_t recordingDurationSeconds = 0;
 volatile uint32_t recordingDurationUpdatedAt = 0;
 volatile int cameraBattery = -1;
+volatile int cameraMode = -1;
+volatile int videoResolution = -1;
+volatile int videoFps = -1;
+volatile int videoAspectRatio = -1;
 volatile bool commandReplyReceived = false;
 volatile uint8_t commandError = 0xFF;
 volatile bool statusChanged = false;
 volatile bool connectionLost = false;
 bool connectingInProgress = false;
+bool statusRegistered = false;
+
+enum InfoPage : uint8_t { PAGE_MAIN, PAGE_CAMERA, PAGE_BATTERIES, PAGE_CONNECTION, PAGE_COUNT };
+InfoPage currentPage = PAGE_MAIN;
 
 String cameraName = "GoPro";
 String currentTitle;
@@ -97,7 +109,118 @@ void drawScreen(const char* title, const char* detail = nullptr) {
   renderScreen();
 }
 
+const char* modeLabel(int value) {
+  switch (value) {
+    case 1000: return "VIDEO";
+    case 1001: return "PHOTO";
+    case 1002: return "TIMELAPSE";
+    default: return "CAMERA";
+  }
+}
+
+const char* resolutionLabel(int value) {
+  switch (value) {
+    case 1: return "4K";
+    case 4: return "2.7K";
+    case 6: return "2.7K";
+    case 7: return "1440";
+    case 9: return "1080";
+    case 12: return "720";
+    case 18: return "4K";
+    case 21: return "5.6K";
+    case 24: return "5K";
+    case 25: return "5K";
+    case 26: return "5.3K";
+    case 27: return "5.3K";
+    case 28: return "4K";
+    case 31: return "8K";
+    case 35: return "5.3K";
+    case 36: return "4K";
+    case 37: return "4K";
+    case 38: return "900";
+    case 100: return "5.3K";
+    case 101: return "5.3K";
+    case 107: return "5.3K";
+    case 108: return "4K";
+    case 109: return "4K";
+    case 110: return "1080";
+    case 111: return "2.7K";
+    case 112: return "4K";
+    case 113: return "5.3K";
+    default: return "--";
+  }
+}
+
+const char* fpsLabel(int value) {
+  switch (value) {
+    case 0: return "240";
+    case 1: return "120";
+    case 2: return "100";
+    case 3: return "90";
+    case 5: return "60";
+    case 6: return "50";
+    case 8: return "30";
+    case 9: return "25";
+    case 10: return "24";
+    case 13: return "200";
+    case 15: return "400";
+    case 16: return "360";
+    case 17: return "300";
+    default: return "--";
+  }
+}
+
+const char* aspectLabel(int value) {
+  switch (value) {
+    case 0: return "4:3";
+    case 1: return "16:9";
+    case 3: return "8:7";
+    case 4: return "9:16";
+    case 5: return "21:9";
+    case 6: return "1:1";
+    default: return "--";
+  }
+}
+
 void drawCurrentState() {
+  if (currentPage == PAGE_CAMERA) {
+    if (!connected) {
+      drawScreen("CAMERA", "not connected");
+      return;
+    }
+    char footer[40];
+    snprintf(footer, sizeof(footer), "%s | %s | %sfps",
+             aspectLabel(videoAspectRatio), resolutionLabel(videoResolution),
+             fpsLabel(videoFps));
+    drawScreen(modeLabel(cameraMode), footer);
+    return;
+  }
+
+  if (currentPage == PAGE_BATTERIES) {
+    updatePowerStatus();
+    char title[24];
+    char footer[40];
+    if (connected && cameraBattery >= 0) snprintf(title, sizeof(title), "GP %d%%", cameraBattery);
+    else snprintf(title, sizeof(title), "GP --");
+    if (m5Battery >= 0) {
+      snprintf(footer, sizeof(footer), "M5 %d%% | %s power", m5Battery,
+               externalPower ? "USB" : "battery");
+    } else {
+      snprintf(footer, sizeof(footer), "M5 -- | %s power",
+               externalPower ? "USB" : "battery");
+    }
+    drawScreen(title, footer);
+    return;
+  }
+
+  if (currentPage == PAGE_CONNECTION) {
+    char footer[40];
+    if (connected) snprintf(footer, sizeof(footer), "%s | FW v%s", cameraName.c_str(), FW_VERSION);
+    else snprintf(footer, sizeof(footer), "FW v%s | hold B", FW_VERSION);
+    drawScreen(connected ? "CONNECTED" : "DISCONNECTED", footer);
+    return;
+  }
+
   if (!connected) {
     drawScreen("PRESS A", "camera disconnected");
     return;
@@ -114,16 +237,13 @@ void drawCurrentState() {
     uint32_t hours = elapsed / 3600;
     uint32_t minutes = (elapsed / 60) % 60;
     uint32_t seconds = elapsed % 60;
-    if (cameraBattery >= 0) {
-      snprintf(footer, sizeof(footer), "%02lu:%02lu:%02lu | GP %d%%",
-               (unsigned long)hours, (unsigned long)minutes,
-               (unsigned long)seconds, cameraBattery);
-    } else {
-      snprintf(footer, sizeof(footer), "%02lu:%02lu:%02lu",
-               (unsigned long)hours, (unsigned long)minutes,
-               (unsigned long)seconds);
-    }
-    drawScreen("REC", footer);
+    char timer[16];
+    snprintf(timer, sizeof(timer), "%02lu:%02lu:%02lu",
+             (unsigned long)hours, (unsigned long)minutes,
+             (unsigned long)seconds);
+    if (cameraBattery >= 0) snprintf(footer, sizeof(footer), "REC | GP %d%%", cameraBattery);
+    else snprintf(footer, sizeof(footer), "REC");
+    drawScreen(timer, footer);
   }
   else if (recordingKnown) drawScreen("READY", footer);
   else drawScreen("CONNECTED", "status unknown");
@@ -136,6 +256,7 @@ class ClientCallbacks : public BLEClientCallbacks {
     recordingKnown = false;
     commandReq = nullptr;
     queryReq = nullptr;
+    statusRegistered = false;
     if (!connectingInProgress) connectionLost = true;
   }
 };
@@ -151,24 +272,34 @@ void commandNotify(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   }
 }
 
-// Defensive parser for status-value response/notification TLVs.
-// Typical payload: frame-length, query-id, error, status-id, value-length, value...
-void queryNotify(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
-  Serial.print("Query response: ");
-  for (size_t i=0; i<len; ++i) Serial.printf("%02X ", data[i]);
-  Serial.println();
-  if (len < 5) return;
+// Parse a complete Open GoPro query payload after BLE packet reassembly.
+// Payload: query-id, error, then repeated item-id, value-length, value TLVs.
+void parseQueryPayload(const uint8_t* payload, size_t len) {
+  if (len < 4 || payload[1] != 0) return;
 
-  size_t i = 3; // skip frame length, response/query ID, error
+  bool settingsResponse = (payload[0] & 0x7F) == 0x12;
+  size_t i = 2;
   while (i + 2 <= len) {
-    uint8_t statusId = data[i++];
-    uint8_t valueLen = data[i++];
-    if (i + valueLen > len) break;
+    uint8_t itemId = payload[i++];
+    uint8_t valueLen = payload[i++];
+    if (i + valueLen > len) return;
     if (valueLen > 0) {
-      if (statusId == 10) {
+      uint32_t integerValue = 0;
+      size_t integerBytes = valueLen > 4 ? 4 : valueLen;
+      for (size_t j = 0; j < integerBytes; ++j) {
+        integerValue = (integerValue << 8) | payload[i + j];
+      }
+
+      if (settingsResponse) {
+        if (itemId == 2) videoResolution = integerValue;
+        else if (itemId == 3) videoFps = integerValue;
+        else if (itemId == 108) videoAspectRatio = integerValue;
+        statusChanged = true;
+      } else if (itemId == 10) {
         bool wasRecording = recording;
-        recording = data[i] != 0;
+        recording = payload[i] != 0;
         if (recording && !wasRecording) {
+          currentPage = PAGE_MAIN;
           recordingDurationSeconds = 0;
           recordingDurationUpdatedAt = millis();
         } else if (!recording) {
@@ -177,22 +308,63 @@ void queryNotify(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
         }
         recordingKnown = true;
         statusChanged = true;
-      } else if (statusId == 13) {
+      } else if (itemId == 13) {
         // Open GoPro encodes integer status values most-significant byte first.
-        uint32_t duration = 0;
-        size_t bytes = valueLen > 4 ? 4 : valueLen;
-        for (size_t j = 0; j < bytes; ++j) {
-          duration = (duration << 8) | data[i + j];
-        }
-        recordingDurationSeconds = duration;
+        recordingDurationSeconds = integerValue;
         recordingDurationUpdatedAt = millis();
         statusChanged = true;
-      } else if (statusId == 70) {
-        cameraBattery = data[i];
+      } else if (itemId == 70) {
+        cameraBattery = payload[i];
+        statusChanged = true;
+      } else if (itemId == 96) {
+        cameraMode = integerValue;
         statusChanged = true;
       }
     }
     i += valueLen;
+  }
+}
+
+// Reassemble short and segmented Open GoPro BLE messages before parsing them.
+void queryNotify(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
+  Serial.print("Query response: ");
+  for (size_t i=0; i<len; ++i) Serial.printf("%02X ", data[i]);
+  Serial.println();
+  if (!len) return;
+
+  static uint8_t message[128];
+  static size_t messageLen = 0;
+  static size_t expectedLen = 0;
+
+  if (data[0] & 0x80) {
+    // Continuation packet: one-byte header followed by more payload bytes.
+    if (!expectedLen || len <= 1) return;
+    size_t bytes = len - 1;
+    if (messageLen + bytes > sizeof(message)) {
+      messageLen = expectedLen = 0;
+      return;
+    }
+    memcpy(message + messageLen, data + 1, bytes);
+    messageLen += bytes;
+  } else {
+    // A short message has a one-byte length header. Bit 5 indicates the
+    // two-byte extended header used by longer, segmented responses.
+    size_t headerLen = (data[0] & 0x20) ? 2 : 1;
+    if (len < headerLen) return;
+    expectedLen = (headerLen == 2)
+                    ? (((size_t)(data[0] & 0x0F) << 8) | data[1])
+                    : (data[0] & 0x1F);
+    messageLen = len - headerLen;
+    if (expectedLen > sizeof(message) || messageLen > sizeof(message)) {
+      messageLen = expectedLen = 0;
+      return;
+    }
+    memcpy(message, data + headerLen, messageLen);
+  }
+
+  if (expectedLen && messageLen >= expectedLen) {
+    parseQueryPayload(message, expectedLen);
+    messageLen = expectedLen = 0;
   }
 }
 
@@ -242,7 +414,9 @@ bool connectCamera() {
     connectingInProgress = false;
     return false;
   }
-  drawScreen("CONNECTING", "opening GoPro service");
+  // Service discovery also gives a sleeping GoPro time to finish waking.
+  // It must begin immediately because an awake GoPro may close an idle link.
+  drawScreen("WAKING UP", "opening GoPro service");
   client->setMTU(517);
 
   BLERemoteService* service = client->getService(GOPRO_SERVICE);
@@ -264,29 +438,32 @@ bool connectCamera() {
     return false;
   }
 
+  drawScreen("GETTING READY", "subscribing to updates");
+
   if (commandRsp->canNotify()) commandRsp->registerForNotify(commandNotify);
   if (queryRsp->canNotify()) queryRsp->registerForNotify(queryNotify);
   connected = true;
 
-  // Give the GoPro time to make its status service ready after BLE connects.
-  drawScreen("GETTING READY", "syncing camera status");
-  delay(3000);
-  if (!connected || !queryReq) {
-    connectingInProgress = false;
-    drawScreen("PAIRING LOST", "pair GoPro, then retry");
-    return false;
-  }
-  queryReq->writeValue(REGISTER_STATUS, sizeof(REGISTER_STATUS), true);
-  delay(300);
-  queryReq->writeValue(QUERY_STATUS, sizeof(QUERY_STATUS), true);
-  delay(500);
   connectingInProgress = false;
-  drawCurrentState();
+  drawScreen("CONNECTED", "ready for command");
   return true;
+}
+
+void syncCameraStatus() {
+  if (!connected || !queryReq) return;
+  if (!statusRegistered) {
+    queryReq->writeValue(REGISTER_STATUS, sizeof(REGISTER_STATUS), true);
+    statusRegistered = true;
+    delay(100);
+  }
+  queryReq->writeValue(QUERY_STATUS, sizeof(QUERY_STATUS), true);
+  delay(50);
+  queryReq->writeValue(QUERY_VIDEO_SETTINGS, sizeof(QUERY_VIDEO_SETTINGS), true);
 }
 
 bool sendShutter(bool on) {
   if (!connectCamera()) return false;
+  currentPage = PAGE_MAIN;
   commandReplyReceived = false;
   commandError = 0xFF;
   drawScreen(on ? "STARTING..." : "STOPPING...");
@@ -305,12 +482,12 @@ bool sendShutter(bool on) {
     return false;
   }
 
-  delay(400);
+  delay(100);
   if (!connected || !queryReq) {
     drawScreen("CONNECTION LOST", "press A to reconnect");
     return false;
   }
-  queryReq->writeValue(QUERY_STATUS, sizeof(QUERY_STATUS), true);
+  syncCameraStatus();
   delay(500);
   drawCurrentState();
   return true;
@@ -321,9 +498,12 @@ void setup() {
   M5.begin(cfg);
   M5.Display.setRotation(3);
   M5.Display.setBrightness(80);
+  M5.BtnB.setHoldThresh(1000);
   Serial.begin(115200);
 
-  drawScreen("GOPRO BLE", "Button A = record");
+  char startup[32];
+  snprintf(startup, sizeof(startup), "FW v%s | A = record", FW_VERSION);
+  drawScreen("GOPRO BLE", startup);
   delay(1000);
 
   BLEDevice::init("M5 GoPro Remote");
@@ -345,39 +525,58 @@ void loop() {
   }
 
   if (M5.BtnA.wasPressed()) {
-    if (!connected) {
-      // First press connects/wakes and starts recording.
-      if (connectCamera()) {
-        bool desired = recordingKnown ? !recording : true;
-        sendShutter(desired);
+    bool wasConnected = connected && client && client->isConnected();
+    if (connectCamera()) {
+      if (!wasConnected) {
+        // A press that wakes/connects the camera means "record now". Send the
+        // shutter command before nonessential status and settings queries.
+        sendShutter(true);
+      } else if (!recordingKnown && queryReq) {
+        syncCameraStatus();
+        uint32_t deadline = millis() + 1200;
+        while (!recordingKnown && (int32_t)(deadline - millis()) > 0) {
+          M5.update();
+          delay(10);
+        }
+        if (recordingKnown) sendShutter(!recording);
+        else drawScreen("STATE UNKNOWN", "wait, then press A");
+      } else {
+        sendShutter(!recording);
       }
-    } else {
-      // Use confirmed state where available; otherwise default to start.
-      bool desired = recordingKnown ? !recording : true;
-      sendShutter(desired);
     }
   }
 
-  // Side button: force reconnect / rescan.
-  if (M5.BtnB.wasPressed()) {
+  // Side button long press: force a full disconnect, rescan, and reconnect.
+  if (M5.BtnB.wasHold()) {
     connectingInProgress = true;
     if (client && client->isConnected()) client->disconnect();
     connected = false;
     recordingKnown = false;
+    currentPage = PAGE_MAIN;
     bool found = scanForCamera();
     connectingInProgress = false;
-    if (found) drawScreen("CAMERA FOUND", "press A to connect");
+    if (found && connectCamera()) {
+      drawScreen("SYNCING", "reading camera status");
+      syncCameraStatus();
+      delay(500);
+      drawCurrentState();
+    }
     else drawScreen("NO GOPRO", "enable GoPro pairing");
+  } else if (M5.BtnB.wasClicked()) {
+    // Side button short press: cycle through the information pages.
+    currentPage = static_cast<InfoPage>((currentPage + 1) % PAGE_COUNT);
+    drawCurrentState();
   }
 
   if (connected && millis() - lastStatusQuery > 5000) {
     lastStatusQuery = millis();
-    if (queryReq) queryReq->writeValue(QUERY_STATUS, sizeof(QUERY_STATUS), true);
+    syncCameraStatus();
   }
 
   // Update the M5 battery/USB indicator without replacing the current message.
   if (millis() - lastScreenRefresh >= 1000) {
-    if (connected && recordingKnown && recording) drawCurrentState();
+    if (currentPage == PAGE_BATTERIES ||
+        (connected && recordingKnown && recording)) drawCurrentState();
     else renderScreen();
   }
   delay(30);
