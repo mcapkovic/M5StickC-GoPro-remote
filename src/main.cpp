@@ -191,7 +191,8 @@ bool connectCamera() {
     return false;
   }
 
-  drawScreen("CONNECTING", cameraName.c_str());
+  // Connecting can take a while when BLE is waking a powered-off GoPro.
+  drawScreen("WAKING UP", "waiting for GoPro");
   if (!client) {
     client = BLEDevice::createClient();
     client->setClientCallbacks(new ClientCallbacks());
@@ -203,6 +204,7 @@ bool connectCamera() {
     connectingInProgress = false;
     return false;
   }
+  drawScreen("CONNECTING", "opening GoPro service");
   client->setMTU(517);
 
   BLERemoteService* service = client->getService(GOPRO_SERVICE);
@@ -228,8 +230,8 @@ bool connectCamera() {
   if (queryRsp->canNotify()) queryRsp->registerForNotify(queryNotify);
   connected = true;
 
-  // A sleeping GoPro may need time to complete boot after BLE connection.
-  drawScreen("BOOTING", "waiting for GoPro");
+  // Give the GoPro time to make its status service ready after BLE connects.
+  drawScreen("GETTING READY", "syncing camera status");
   delay(3000);
   if (!connected || !queryReq) {
     connectingInProgress = false;
