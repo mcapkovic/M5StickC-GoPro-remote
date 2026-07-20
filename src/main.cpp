@@ -17,9 +17,9 @@ static BLEUUID QUERY_RSP("b5f90077-aa8d-11e3-9046-0002a5d5c51b");
 static uint8_t SHUTTER_ON[]  = {0x03, 0x01, 0x01, 0x01};
 static uint8_t SHUTTER_OFF[] = {0x03, 0x01, 0x01, 0x00};
 
-// Query status 10 (encoding) and 70 (battery percentage).
-static uint8_t QUERY_STATUS[]    = {0x03, 0x13, 0x0A, 0x46};
-static uint8_t REGISTER_STATUS[] = {0x03, 0x53, 0x0A, 0x46};
+// Query status 10 (encoding), 13 (recording duration), and 70 (battery percentage).
+static uint8_t QUERY_STATUS[]    = {0x04, 0x13, 0x0A, 0x0D, 0x46};
+static uint8_t REGISTER_STATUS[] = {0x04, 0x53, 0x0A, 0x0D, 0x46};
 
 BLEClient* client = nullptr;
 BLERemoteCharacteristic* commandReq = nullptr;
@@ -29,6 +29,8 @@ BLEAdvertisedDevice* foundCamera = nullptr;
 volatile bool connected = false;
 volatile bool recordingKnown = false;
 volatile bool recording = false;
+volatile uint32_t recordingDurationSeconds = 0;
+volatile uint32_t recordingDurationUpdatedAt = 0;
 volatile int cameraBattery = -1;
 volatile bool commandReplyReceived = false;
 volatile uint8_t commandError = 0xFF;
@@ -104,7 +106,25 @@ void drawCurrentState() {
   if (cameraBattery >= 0) snprintf(footer, sizeof(footer), "Connected | GP %d%%", cameraBattery);
   else snprintf(footer, sizeof(footer), "Connected");
 
-  if (recordingKnown && recording) drawScreen("REC", footer);
+  if (recordingKnown && recording) {
+    uint32_t elapsed = recordingDurationSeconds;
+    if (recordingDurationUpdatedAt) {
+      elapsed += (millis() - recordingDurationUpdatedAt) / 1000;
+    }
+    uint32_t hours = elapsed / 3600;
+    uint32_t minutes = (elapsed / 60) % 60;
+    uint32_t seconds = elapsed % 60;
+    if (cameraBattery >= 0) {
+      snprintf(footer, sizeof(footer), "%02lu:%02lu:%02lu | GP %d%%",
+               (unsigned long)hours, (unsigned long)minutes,
+               (unsigned long)seconds, cameraBattery);
+    } else {
+      snprintf(footer, sizeof(footer), "%02lu:%02lu:%02lu",
+               (unsigned long)hours, (unsigned long)minutes,
+               (unsigned long)seconds);
+    }
+    drawScreen("REC", footer);
+  }
   else if (recordingKnown) drawScreen("READY", footer);
   else drawScreen("CONNECTED", "status unknown");
 }
@@ -146,8 +166,26 @@ void queryNotify(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
     if (i + valueLen > len) break;
     if (valueLen > 0) {
       if (statusId == 10) {
+        bool wasRecording = recording;
         recording = data[i] != 0;
+        if (recording && !wasRecording) {
+          recordingDurationSeconds = 0;
+          recordingDurationUpdatedAt = millis();
+        } else if (!recording) {
+          recordingDurationSeconds = 0;
+          recordingDurationUpdatedAt = 0;
+        }
         recordingKnown = true;
+        statusChanged = true;
+      } else if (statusId == 13) {
+        // Open GoPro encodes integer status values most-significant byte first.
+        uint32_t duration = 0;
+        size_t bytes = valueLen > 4 ? 4 : valueLen;
+        for (size_t j = 0; j < bytes; ++j) {
+          duration = (duration << 8) | data[i + j];
+        }
+        recordingDurationSeconds = duration;
+        recordingDurationUpdatedAt = millis();
         statusChanged = true;
       } else if (statusId == 70) {
         cameraBattery = data[i];
@@ -338,6 +376,9 @@ void loop() {
   }
 
   // Update the M5 battery/USB indicator without replacing the current message.
-  if (millis() - lastScreenRefresh >= 1000) renderScreen();
+  if (millis() - lastScreenRefresh >= 1000) {
+    if (connected && recordingKnown && recording) drawCurrentState();
+    else renderScreen();
+  }
   delay(30);
 }
