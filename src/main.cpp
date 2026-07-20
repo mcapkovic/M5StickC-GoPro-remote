@@ -6,7 +6,7 @@
 #include <BLERemoteCharacteristic.h>
 #include <BLESecurity.h>
 
-static constexpr const char* FW_VERSION = "1.0.0";
+static constexpr const char* FW_VERSION = "1.0.1";
 
 // Open GoPro BLE UUIDs
 static BLEUUID GOPRO_SERVICE((uint16_t)0xFEA6);
@@ -27,7 +27,9 @@ static uint8_t QUERY_VIDEO_SETTINGS[] = {0x04, 0x12, 0x02, 0x03, 0x6C};
 
 BLEClient* client = nullptr;
 BLERemoteCharacteristic* commandReq = nullptr;
+BLERemoteCharacteristic* commandRsp = nullptr;
 BLERemoteCharacteristic* queryReq = nullptr;
+BLERemoteCharacteristic* queryRsp = nullptr;
 BLEAdvertisedDevice* foundCamera = nullptr;
 
 volatile bool connected = false;
@@ -46,6 +48,7 @@ volatile bool statusChanged = false;
 volatile bool connectionLost = false;
 bool connectingInProgress = false;
 bool statusRegistered = false;
+bool notificationsReady = false;
 
 enum InfoPage : uint8_t { PAGE_MAIN, PAGE_CAMERA, PAGE_BATTERIES, PAGE_CONNECTION, PAGE_COUNT };
 InfoPage currentPage = PAGE_MAIN;
@@ -255,8 +258,11 @@ class ClientCallbacks : public BLEClientCallbacks {
     connected = false;
     recordingKnown = false;
     commandReq = nullptr;
+    commandRsp = nullptr;
     queryReq = nullptr;
+    queryRsp = nullptr;
     statusRegistered = false;
+    notificationsReady = false;
     if (!connectingInProgress) connectionLost = true;
   }
 };
@@ -428,9 +434,9 @@ bool connectCamera() {
   }
 
   commandReq = service->getCharacteristic(COMMAND_REQ);
-  auto* commandRsp = service->getCharacteristic(COMMAND_RSP);
+  commandRsp = service->getCharacteristic(COMMAND_RSP);
   queryReq = service->getCharacteristic(QUERY_REQ);
-  auto* queryRsp = service->getCharacteristic(QUERY_RSP);
+  queryRsp = service->getCharacteristic(QUERY_RSP);
   if (!commandReq || !commandRsp || !queryReq || !queryRsp) {
     client->disconnect();
     drawScreen("GATT ERROR", "unsupported GoPro service");
@@ -438,15 +444,22 @@ bool connectCamera() {
     return false;
   }
 
-  drawScreen("GETTING READY", "subscribing to updates");
-
-  if (commandRsp->canNotify()) commandRsp->registerForNotify(commandNotify);
-  if (queryRsp->canNotify()) queryRsp->registerForNotify(queryNotify);
   connected = true;
 
   connectingInProgress = false;
   drawScreen("CONNECTED", "ready for command");
   return true;
+}
+
+bool setupNotifications(const char* detail = "subscribing to updates") {
+  if (notificationsReady) return true;
+  if (!connected || !commandRsp || !queryRsp) return false;
+
+  drawScreen("GETTING READY", detail);
+  if (commandRsp->canNotify()) commandRsp->registerForNotify(commandNotify);
+  if (queryRsp->canNotify()) queryRsp->registerForNotify(queryNotify);
+  notificationsReady = true;
+  return connected;
 }
 
 void syncCameraStatus() {
@@ -463,6 +476,7 @@ void syncCameraStatus() {
 
 bool sendShutter(bool on) {
   if (!connectCamera()) return false;
+  bool canWaitForReply = notificationsReady;
   currentPage = PAGE_MAIN;
   commandReplyReceived = false;
   commandError = 0xFF;
@@ -471,15 +485,25 @@ bool sendShutter(bool on) {
   size_t size = on ? sizeof(SHUTTER_ON) : sizeof(SHUTTER_OFF);
   commandReq->writeValue(packet, size, true);
 
-  uint32_t deadline = millis() + 2500;
-  while (!commandReplyReceived && (int32_t)(deadline - millis()) > 0) {
-    M5.update();
-    delay(10);
-  }
-  if (commandReplyReceived && commandError != 0) {
-    char msg[24]; snprintf(msg, sizeof(msg), "GoPro error %u", commandError);
-    drawScreen("COMMAND FAIL", msg);
-    return false;
+  if (canWaitForReply) {
+    uint32_t deadline = millis() + 2500;
+    while (!commandReplyReceived && (int32_t)(deadline - millis()) > 0) {
+      M5.update();
+      delay(10);
+    }
+    if (commandReplyReceived && commandError != 0) {
+      char msg[24]; snprintf(msg, sizeof(msg), "GoPro error %u", commandError);
+      drawScreen("COMMAND FAIL", msg);
+      return false;
+    }
+  } else {
+    // The first shutter write has already been sent. Slow notification setup
+    // happens afterward so it cannot delay the actual start of recording.
+    drawScreen(on ? "RECORDING" : "STOP SENT", "syncing display");
+    if (!setupNotifications("recording already sent")) {
+      drawScreen("SYNC FAILED", "record command was sent");
+      return false;
+    }
   }
 
   delay(100);
@@ -556,10 +580,12 @@ void loop() {
     bool found = scanForCamera();
     connectingInProgress = false;
     if (found && connectCamera()) {
-      drawScreen("SYNCING", "reading camera status");
-      syncCameraStatus();
-      delay(500);
-      drawCurrentState();
+      if (setupNotifications()) {
+        drawScreen("SYNCING", "reading camera status");
+        syncCameraStatus();
+        delay(500);
+        drawCurrentState();
+      }
     }
     else drawScreen("NO GOPRO", "enable GoPro pairing");
   } else if (M5.BtnB.wasClicked()) {
